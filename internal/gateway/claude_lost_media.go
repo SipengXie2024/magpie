@@ -34,10 +34,28 @@ type wordPart struct {
 // messageParts is each message's parts as hashMessages reads them, those
 // with no words left out. A call is told by its place among the
 // conversation's calls, and a result by the call it answers.
+//
+// A {role: "system"} message has none: it is the client agent's notice,
+// sent for the one request, and not the conversation a run holds. Claude
+// Code 2.1.332 puts one after the last boundary of every Fable 5.1 and
+// Mythos 5.1 request ("First privately list what you need next…", its
+// batching reminder) and takes it out of the next request. Read as words,
+// the conversation each run heard ended with a notice no later request
+// carried: every tool round went to a new Claude Code told the whole
+// conversation ("earlier messages changed while the run that made the calls
+// waits for them"), and every next turn too (11-30: 63 of a Mythos 5.1
+// sub-agent's 69 requests read 10,539 tokens from the cache, and 97.5% of
+// what they all sent was written to it again). The words a run needs from
+// one, a message the user sent mid-turn or a task's notification, reach it
+// with the results (saidWithResults, withTaskNotices) and stay in its own
+// session.
 func messageParts(msgs []Message) [][]wordPart {
 	out := make([][]wordPart, len(msgs))
 	n, calls := 0, map[string]int{} // a call's id → its place
 	for i, m := range msgs {
+		if m.Role == "system" {
+			continue
+		}
 		for _, p := range m.Parts {
 			var s string
 			media := 0

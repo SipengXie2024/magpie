@@ -1619,6 +1619,20 @@ is either refused or kept and then taken out by `removeRun`.
   is never told and whose fields (`cch`, `cc_prompt_id`, `cc_prev_req`…)
   change every turn; with it in, no next turn found its run (#1638). The
   exact match is that key, from `nextTurn`'s split of the next request.
+- `hashMessages` reads no `{role: "system"}` message (`messageParts`): it
+  is the client agent's notice for one request. Claude Code 2.1.332 ends
+  every Fable 5.1 and Mythos 5.1 request with one, its batching reminder
+  ("First privately list what you need next…"), and takes it out of the
+  next. Read as words, the conversation a run heard ended with a notice no
+  later request carried, so `follows` turned every tool round away
+  ("earlier messages changed while the run that made the calls waits for
+  them") and no next turn found its run: each went to a new Claude Code
+  told the whole conversation (11-30: 63 of a Mythos 5.1 sub-agent's 69
+  requests read 10,539 tokens from the cache, 97.5% of what they sent
+  written again). What a run needs from such a message, words the user
+  sent mid-turn or a task's notification, it is handed with the results
+  (`saidWithResults`, `withTaskNotices`). `TestClaudeToolResultsGoOnPastTheNoticeTheClientTookOut`,
+  `TestClaudeNextTurnFindsTheRunPastTheNotice`.
 - It also keeps a `looseTurn`: the same settings without the tools, the
   message count, the conversation before the last turn (hashed; its system
   prompt also without the billing line), and the
