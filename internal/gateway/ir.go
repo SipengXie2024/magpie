@@ -32,6 +32,13 @@ const (
 	// (advisor_serve.go): ID the call's, Text the advice, or Name an
 	// error_code and nothing in Text
 	Advice Kind = "advisor"
+	// ServerBlock is a block Anthropic's server wrote in the assistant's
+	// message for a server tool it ran there, kept whole in Sealed: the
+	// advisor's server_tool_use and its advisor_tool_result when a Claude
+	// subscription's run asked Anthropic's own advisor (runAdvisor). It
+	// goes back to Messages as it came and is nothing to another API, nor
+	// to the conversation a run is matched by (messageParts)
+	ServerBlock Kind = "server_block"
 )
 
 // Part is one block of a message.
@@ -337,6 +344,11 @@ type Request struct {
 	// itself (advisor_serve.go), "" when it doesn't: its calls and results
 	// in the conversation are ToolCall and ToolResult parts then
 	Advisor string
+	// RunAdvisor is the model Anthropic's server runs Claude Code's
+	// advisor on, by Anthropic's name for it, when a Claude subscription's
+	// run asks Anthropic's own advisor (runAdvisor), "" otherwise: its
+	// calls and results in the conversation are ServerBlock parts then
+	RunAdvisor string
 	// WebAccess is the external_web_access of the client's web_search
 	// tool, as it sent it: Codex's web_search mode (false for "cached",
 	// true for "live"), which magpie's own search for a model that can't
@@ -503,6 +515,9 @@ const (
 	// KAdvice: Claude Code's advisor run by magpie (advisor_serve.go), ID
 	// the call's, Text the advice, or Code its error_code
 	KAdvice
+	// KServed: Text is a block Anthropic's server wrote for a server tool
+	// it ran (the advisor's call or result, runAdvisor), whole
+	KServed
 )
 
 // Event is one thing a streaming reply said.
@@ -886,6 +901,9 @@ func (c *collector) add(ev Event) {
 	case KAdvice:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Advice, ID: ev.ID, Text: ev.Text, Name: ev.Code})
+	case KServed:
+		c.closeTool()
+		c.res.Parts = append(c.res.Parts, Part{Kind: ServerBlock, Sealed: json.RawMessage(ev.Text), SealedBy: sealAnthropic})
 	}
 	switch ev.Kind {
 	case KStart, KUsage, KError, KAlive:

@@ -155,3 +155,89 @@ func TestClaudeBranchForSummaryWhileTheReplyStreams(t *testing.T) {
 		t.Fatalf("branch = %+v, want cut before the call toolu_1", got)
 	}
 }
+
+// A reply that asks Anthropic's advisor (runAdvisor) goes on while the
+// advisor thinks, so Claude Code's agent summary comes before the reply
+// has made a call: no line answers it. The run still answers the
+// conversation the summary repeats, and its session has the reply's words
+// so far, so the summary goes on in a copy of the session as it stands,
+// where a new Claude Code was told the whole conversation and all of it
+// was written to the cache again. The summary's words are the start of
+// what that reply has said: a turn past a reply the client had from
+// elsewhere, another conversation's, or one after the reply ended is not
+// taken.
+func TestClaudeBranchForSummaryBeforeTheReplyCalls(t *testing.T) {
+	dir := t.TempDir()
+	const sid = "lead-session"
+	lines := []string{
+		`{"uuid":"u1","sessionId":"` + sid + `","type":"user"}`,
+		`{"uuid":"a-words","sessionId":"` + sid + `","type":"assistant"}`,
+		`{"uuid":"a-advisor","sessionId":"` + sid + `","type":"assistant"}`,
+	}
+	// the line being written has no newline yet
+	body := strings.Join(lines, "\n") + "\n" + `{"uuid":"a-half","sessionId":"` + sid + `"`
+	if err := os.WriteFile(filepath.Join(dir, sid+".jsonl"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	user := func(s string) Message { return Message{Role: "user", Parts: []Part{{Kind: Text, Text: s}}} }
+	words := Message{Role: "assistant", Parts: []Part{{Kind: Text, Text: "Let me ask."}, {Kind: ServerBlock, Sealed: []byte(servedAdvisorCall)}, {Kind: ServerBlock, Sealed: []byte(servedAdvisorResult)}}}
+	history := []Message{user("task")}
+
+	b := newSubscriptionBridge()
+	run := &subscriptionRun{sessionID: sid, sessions: []string{dir}, tui: true, told: historyKey(history)}
+	own := "claude\x00u"
+	run.owner.Store(&own)
+	b.runs["r"] = run
+	ch := run.attach()
+	go func() {
+		for range ch {
+		}
+	}()
+	run.emit(Event{Kind: KStart})
+	run.emit(Event{Kind: KText, Text: "Let me ask."})
+	run.emit(Event{Kind: KServed, Text: servedAdvisorCall})
+	run.emit(Event{Kind: KServed, Text: servedAdvisorResult})
+
+	// a turn past the reply, which the client had from elsewhere: the
+	// run's session has no part of it (#5405)
+	elsewhere := Message{Role: "assistant", Parts: []Part{{Kind: Text, Text: "the tests pass"}}}
+	past := &Request{Messages: append(append(append([]Message{}, history...), elsewhere), user("now commit it"))}
+	if got, _ := b.branch(past, own); got != nil {
+		t.Fatalf("a turn past the reply was branched off the run: %+v", got)
+	}
+
+	req := &Request{Messages: append(append(append([]Message{}, history...), words), user("Describe your most recent action in 3-5 words."))}
+	got, why := b.branch(req, own)
+	if got == nil {
+		t.Fatalf("no branch for the summary request: %s", why)
+	}
+	if !got.whole || got.cut != "" || got.cutBefore || len(got.cutCalls) != 0 || len(got.since) != 1 {
+		t.Fatalf("branch = %+v, want the session as it stands, told the summary only", got)
+	}
+	id, err := cutSessionWhole(got.sessions, got.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := os.ReadFile(filepath.Join(dir, id+".jsonl"))
+	if s := string(b2); !strings.Contains(s, "a-advisor") || strings.Contains(s, "a-half") || !strings.Contains(s, `"sessionId":"`+id+`"`) {
+		t.Fatalf("the branch keeps %q, want the whole lines, as its own session", s)
+	}
+
+	other := &Request{Messages: []Message{user("another task"), words, user("summary")}}
+	if got, why := b.branch(other, own); got != nil || !strings.Contains(why, "no run waits") {
+		t.Fatalf("another conversation: %v %q", got, why)
+	}
+	// a summary sent before the reply said a word (its advisor still
+	// thinking) has only the conversation before it
+	early := &Request{Messages: append(append([]Message{}, history...), Message{Role: "assistant", Parts: []Part{{Kind: Thinking, Text: "ask first"}}}, user("Describe your most recent action in 3-5 words."))}
+	if got, why := b.branch(early, own); got == nil || !got.whole {
+		t.Fatalf("a summary before the reply's first words: %+v %q", got, why)
+	}
+
+	// once the reply has ended, its words are the session's last reply
+	// and no longer the one being written
+	run.emit(Event{Kind: KStop})
+	if got, _ := b.branch(req, own); got != nil {
+		t.Fatal("a run whose reply ended was branched as it stands")
+	}
+}

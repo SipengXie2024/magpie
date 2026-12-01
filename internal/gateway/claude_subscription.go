@@ -425,6 +425,10 @@ type subscriptionRun struct {
 	// the client was told them: a client that names them by ids of its own
 	// (AmpCode) has its results paired with them by position (remap)
 	shown []shownCall
+	// replySaid is the words the reply under way told the client so far,
+	// under r.mu: a side request whose last reply is the start of them is
+	// sent while that reply is still being written (branch)
+	replySaid strings.Builder
 	// unended is whether the segment's reply has begun (KStart) and not
 	// ended, by its stop or an error, under r.mu: a Claude Code whose
 	// output ends then exited mid-reply (readOutput)
@@ -1086,7 +1090,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	mcpConfig, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
 		"magpie": map[string]any{"command": exe, "args": []string{claudetui.MCPCommand, callbackPath, toolsPath, filepath.Join(tmp, "listed")}},
 	}})
-	args := claudeCLIArgs(claudeRunName(model, req.claudeWindow), string(mcpConfig), req.Effort, req.WebSearch)
+	args := claudeCLIArgs(claudeRunName(model, req.claudeWindow), string(mcpConfig), req.Effort, req.WebSearch, req.RunAdvisor)
 	if req.ThinkOff {
 		// the client turned thinking off, as Claude Code's auto mode
 		// classifier and its small asks do: a run at Claude Code's own
@@ -1168,7 +1172,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		log.Printf("claude: a branch of a claude -p run's session goes to a new interactive Claude Code, told the whole conversation")
 		from, req.branch = nil, nil
 	}
-	if from != nil && (from.cut != "" || len(from.cutCalls) > 0) {
+	if from != nil && (from.cut != "" || len(from.cutCalls) > 0 || from.whole) {
 		// a branch is a copy of the run's session as far as the reply
 		// that made the calls, a session of its own: Claude Code's
 		// interactive mode doesn't take --resume-session-at, and resumes
@@ -1181,7 +1185,10 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		}
 		var sid string
 		var err error
-		if from.cut == "" {
+		if from.whole {
+			how = "a side request sent while its run was still answering the conversation goes on in a branch of that run's session as it stands"
+			sid, err = cutSessionWhole(from.sessions, from.session)
+		} else if from.cut == "" {
 			sid, err = cutSessionBeforeCalls(from.sessions, from.session, from.cutCalls)
 		} else {
 			sid, err = cutter(from.sessions, from.session, from.cut)
@@ -1192,7 +1199,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		} else {
 			log.Printf("claude: %s (%d messages)", how, len(from.since))
 			from.mu.Lock()
-			from.session, from.cut, from.cutCalls, from.cutBefore, from.gone = sid, "", nil, false, false
+			from.session, from.cut, from.cutCalls, from.cutBefore, from.whole, from.gone = sid, "", nil, false, false, false
 			from.mu.Unlock()
 		}
 	}
@@ -2853,6 +2860,10 @@ type savedSession struct {
 	// cutCalls: the cut is before the line of these tool calls, found by
 	// their ids, when the line's uuid isn't known yet (#6128).
 	cutCalls []string
+	// whole: the cut is where the session stands, its whole lines: a side
+	// request sent while the run was still answering the conversation it
+	// repeats, before the reply made a call (branch)
+	whole bool
 	// tui: the session was made by Claude Code's interactive mode; a
 	// branch of it is too, where it can be (claudePrint)
 	tui bool
@@ -3204,6 +3215,43 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 			break
 		}
 	}
+	if found == nil && pending {
+		// The run may still be writing the reply: a reply's call is noted
+		// only once streamed, and a reply that asks Anthropic's advisor
+		// (runAdvisor) goes on for as long as the advisor thinks, so
+		// Claude Code's agent summary, every 30 seconds, comes while it
+		// does. The summary repeats the reply so far, and the run's session
+		// has that reply too: the summary goes on in a copy of the session
+		// as it stands, where a new Claude Code was told the whole
+		// conversation and all of it was written to the cache again. The
+		// summary's words are the start of what the reply has said: a turn
+		// past a reply the client had from elsewhere is no part of the
+		// run's session.
+		var words strings.Builder
+		for _, m := range msgs[k:i] {
+			for _, p := range m.Parts {
+				if p.Kind == Text {
+					words.WriteString(p.Text)
+				}
+			}
+		}
+		said := squashSpace(words.String())
+		for _, run := range runs {
+			if _, gone := ended[run]; gone || run.owned() != owner {
+				continue
+			}
+			run.mu.Lock()
+			sid, sessions, prefix := run.sessionID, slices.Clone(run.sessions), run.cachePrefix
+			ok := run.told == told && run.unended && strings.HasPrefix(squashSpace(run.replySaid.String()), said) &&
+				!run.closed && !run.rewound && run.lean == req.leanPrompt && !run.clientMarks && (run.tui || !wantTUI(req))
+			run.mu.Unlock()
+			if !ok || sid == "" || len(sessions) == 0 {
+				continue
+			}
+			found = &savedSession{session: sid, sessions: sessions, owner: owner, at: time.Now(), since: msgs[i:], whole: true, tui: run.tui, appended: run.appended, cachePrefix: prefix, gone: true}
+			break
+		}
+	}
 	if found == nil {
 		return nil, why
 	}
@@ -3433,6 +3481,20 @@ func cutAfterReply(b []byte, msg string, completed bool) int {
 // session as it stood before that message was told.
 func cutSessionBefore(dirs []string, sid, uuid string) (string, error) {
 	return cutSessionAt(dirs, sid, uuid, cutBefore)
+}
+
+// squashSpace is s without its whitespace: a client keeps a reply's words
+// split into blocks and trimmed as it likes.
+func squashSpace(s string) string {
+	return strings.Join(strings.Fields(s), "")
+}
+
+// cutSessionWhole is cutSession as far as the session's last whole line:
+// a reply being written has its words so far there, each block a line.
+func cutSessionWhole(dirs []string, sid string) (string, error) {
+	return cutSessionWhere(dirs, sid, "a whole line", func(b []byte, last bool) int {
+		return bytes.LastIndexByte(b, '\n') + 1
+	})
 }
 
 // cutSessionBeforeCalls is cutSession as far as the line before the first
@@ -3969,11 +4031,13 @@ func (r *subscriptionRun) park() {
 // Nor is the client's billing line, which renderClaudePrompt leaves out of
 // what a run is told: its Claude Code changes fields in it every turn (cch,
 // cc_prompt_id, cc_prev_req…), and with them in the key no turn found the
-// run it went on from, so each started one anew (#1638).
+// run it went on from, so each started one anew (#1638). The model of
+// Anthropic's advisor a run declares (RunAdvisor) is in it: a run's
+// settings are fixed when it starts.
 func turnKey(owner string, req *Request, msgs []Message) string {
 	h := sha256.New()
 	tools, _ := json.Marshal(req.Tools)
-	fmt.Fprintf(h, "%s\x00%s\x00%t\x00%t\x00%s\x00%s\x00%s\x00%t\x00%s", owner, req.Model, req.Effort != "", req.ThinkOff, req.ToolChoice, withoutBillingHeader(req.System), tools, req.WebSearch, req.Format.schema())
+	fmt.Fprintf(h, "%s\x00%s\x00%t\x00%t\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s", owner, req.Model, req.Effort != "", req.ThinkOff, req.ToolChoice, withoutBillingHeader(req.System), tools, req.WebSearch, req.Format.schema(), req.RunAdvisor)
 	cacheIdentity(h, req)
 	hashMessages(h, msgs, nil)
 	return hex.EncodeToString(h.Sum(nil))
@@ -4137,8 +4201,9 @@ func claudeRunName(model string, window int) string {
 
 // claudeCLIArgs runs Claude Code with none of its own tools but, when the
 // client offered a web search (Claude Code's own WebSearch tool asks for
-// Anthropic's), its WebSearch, which searches as the subscription does.
-func claudeCLIArgs(model, mcpConfig, effort string, web bool) []string {
+// Anthropic's), its WebSearch, which searches as the subscription does,
+// and, with advisor, Anthropic's advisor on that model (runAdvisor).
+func claudeCLIArgs(model, mcpConfig, effort string, web bool, advisor string) []string {
 	own := ""
 	if web {
 		own = "WebSearch"
@@ -4147,7 +4212,7 @@ func claudeCLIArgs(model, mcpConfig, effort string, web bool) []string {
 		"-p", "--output-format", "stream-json", "--input-format", "stream-json",
 		"--include-partial-messages", "--verbose", "--model", model,
 		"--tools", own, "--strict-mcp-config", "--mcp-config", mcpConfig,
-		"--setting-sources", "", "--settings", claudeRunSettings, "--dangerously-skip-permissions",
+		"--setting-sources", "", "--settings", claudeRunSettingsFor(advisor), "--dangerously-skip-permissions",
 		// the run's history lives in the process; start keeps it on disk
 		// where a turn after the run is let go can go on with it
 		// (savedSession), in the folder all runs share
@@ -4449,7 +4514,9 @@ func (r *subscriptionRun) emit(ev Event) {
 		switch ev.Kind {
 		case KStart: // a reply begins
 			r.shown, r.unended = nil, true
+			r.replySaid.Reset()
 		case KText:
+			r.replySaid.WriteString(ev.Text)
 			if r.adviceReq != nil {
 				r.adviceSaid = append(r.adviceSaid, ev.Text)
 			}
@@ -4525,6 +4592,11 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 	// Code, not the client: its block is left out, and the message it ends
 	// goes on in the next one, so the client hears one reply.
 	own := map[int]bool{} // this message's blocks that are such calls
+	// Anthropic's advisor, which the run's Claude Code declares itself
+	// (runAdvisor), is answered by Anthropic's server inside the message:
+	// its call and result go to the client whole, as the server wrote
+	// them (KServed), and the call's input deltas are in its block already.
+	served := map[int]bool{}
 	// With a schema the answer is what Claude Code's StructuredOutput call
 	// gave once Claude Code took it as fitting: its result's
 	// structured_output. A call that doesn't fit is told so and made again,
@@ -4674,11 +4746,19 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		if ok && !search && name == rest && r.tools != nil && !r.tools[rest] && magpieServerTool(rest) {
 			name = called
 		}
+		// The advisor is never a tool of the client's: Claude Code names no
+		// tool of its own advisor (advisorAsked). A model that calls it by
+		// the run's MCP name, when magpie offers no such tool (Anthropic's
+		// own advisor, runAdvisor, is declared by the run's Claude Code),
+		// is answered "No such tool available" by that Claude Code; handed
+		// over, the client answered it so and the result found no run
+		// waiting for it.
+		guessed := ok && !search && name == advisorTool && r.tools != nil && !r.tools[advisorTool]
 		r.mu.Unlock()
 		// magpie answers its own web search, as Claude Code does
 		// its WebSearch, and a call of a tool the turn may not call
 		// (mcpCall): the client is never shown it
-		if !ok || search || refused {
+		if !ok || search || refused || guessed {
 			own[index] = true
 			return "", false
 		}
@@ -4691,7 +4771,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 	// begin starts a message: the reply's first, or one it goes on in,
 	// after Claude Code's own call or an attempt cut short
 	begin := func(id, model string, u cliUsage) {
-		own, theirs, stopped, shown = map[int]bool{}, false, false, false
+		own, served, theirs, stopped, shown = map[int]bool{}, map[int]bool{}, false, false, false
 		if inside || cut {
 			inside, cut, refused, refusedDetails = false, false, false, nil
 			before, this = before.plus(this, false), Usage{}
@@ -5093,6 +5173,17 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 					if i < len(raws.Content) {
 						r.emit(Event{Kind: KSealed, Name: sealAnthropic, Text: string(raws.Content[i])})
 					}
+				case "server_tool_use", "advisor_tool_result":
+					// Anthropic's advisor, whole (runAdvisor)
+					if c.Type == "server_tool_use" && c.Name != advisorTool {
+						continue
+					}
+					if raws.Content == nil {
+						_ = json.Unmarshal(envelope.Message, &raws)
+					}
+					if i < len(raws.Content) {
+						r.emit(Event{Kind: KServed, Text: string(raws.Content[i])})
+					}
 				case "thinking":
 					r.emit(Event{Kind: KThinkStart})
 					if c.Thinking != "" {
@@ -5180,6 +5271,19 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 				if json.Unmarshal(b, &raw) == nil && len(raw.Event.Block) > 0 {
 					r.emit(Event{Kind: KSealed, Name: sealAnthropic, Text: string(raw.Event.Block)})
 				}
+			case "server_tool_use", "advisor_tool_result":
+				if e.ContentBlock.Type == "server_tool_use" && e.ContentBlock.Name != advisorTool {
+					break
+				}
+				var raw struct {
+					Event struct {
+						Block json.RawMessage `json:"content_block"`
+					} `json:"event"`
+				}
+				if json.Unmarshal(b, &raw) == nil && len(raw.Event.Block) > 0 {
+					served[e.Index] = true
+					r.emit(Event{Kind: KServed, Text: string(raw.Event.Block)})
+				}
 			}
 		case "content_block_delta":
 			switch e.Delta.Type {
@@ -5190,7 +5294,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			case "signature_delta":
 				r.emit(Event{Kind: KSig, Name: sealAnthropic, Text: e.Delta.Signature})
 			case "input_json_delta":
-				if !own[e.Index] {
+				if !own[e.Index] && !served[e.Index] {
 					r.emit(Event{Kind: KToolArgs, Text: e.Delta.PartialJSON})
 				}
 			}
@@ -5295,6 +5399,10 @@ type cliUsage struct {
 	OutputDetails struct {
 		Thinking int `json:"thinking_tokens"`
 	} `json:"output_tokens_details"`
+	// Iterations are Anthropic's, when its server ran the advisor the run
+	// declared (runAdvisor): each advisor_message is a call of the advisor
+	// model, in no count above (aUsage.Iterations)
+	Iterations []aIteration `json:"iterations"`
 }
 
 // claudeLimits are the allowance windows a rate_limit_event's info tells:
@@ -5414,14 +5522,8 @@ func (u Usage) plus(v Usage, only bool) Usage {
 }
 
 func (u cliUsage) gateway() Usage {
-	out := Usage{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.OutputDetails.Thinking}
-	if c := u.CacheCreation; c != nil {
-		out.cacheCreationReported = true
-		out.cacheCreationHasCounts = c.Ephemeral5m+c.Ephemeral1h > 0
-		out.CacheWrite = max(out.CacheWrite, c.Ephemeral5m+c.Ephemeral1h)
-		out.CacheWrite1h = c.Ephemeral1h
-	}
-	return out
+	return aUsage{InputTokens: u.Input, OutputTokens: u.Output, CacheReadInputTokens: u.CacheRead, CacheCreationInputTokens: u.CacheWrite,
+		CacheCreation: u.CacheCreation, OutputTokensDetails: &aOutputDetails{ThinkingTokens: u.OutputDetails.Thinking}, Iterations: u.Iterations}.usage()
 }
 
 func renderClaudePrompt(req *Request) ([]map[string]any, error) {
@@ -6040,6 +6142,13 @@ func renderCachedParts(blocks []map[string]any, text *strings.Builder, parts []P
 			}
 		case Image:
 			blocks = imageBlocks(blocks, text, p)
+		case ServerBlock:
+			// Anthropic's advisor, which a run asked (runAdvisor): its
+			// advice is sealed to the request that asked it, so a run told
+			// the conversation anew hears only that it was asked
+			if blockType(p.Sealed) == "advisor_tool_result" {
+				text.WriteString("\n[the advisor was consulted here; its advice is not readable in this retelling]\n")
+			}
 		}
 		// A client block ends its rendered block even without a mark of its
 		// own: the mark a client put on this position last round has moved
@@ -7537,6 +7646,8 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 		// the user lists it by (SetModelID): no wire name reaches its run
 		return s.subscription.start(ctx, req, p.OwnModelID(model), dir, owner, from)
 	}
+	// the advisor of a Claude model of p's is the run's own (runAdvisor)
+	r = r.WithContext(withRunAdvisor(r.Context(), p))
 	return s.serveSubscription(w, r, from, "Claude Code", model, owner, body, usage, start)
 }
 
@@ -7585,16 +7696,28 @@ func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, from 
 
 // bridgeRequest is the request a Claude subscription's run is told, as
 // serveSubscriptionAs reads it: with the client's cache marks when Claude
-// Code places its own, and with Claude Code's advisor, which magpie runs
-// (advisor_serve.go), when magpie serves the advisor's model.
+// Code places its own, and with Claude Code's advisor, which the run asks
+// of Anthropic's server when its model is a Claude model of the
+// subscription's (runAdvisor), else which magpie runs (advisor_serve.go)
+// when magpie serves the advisor's model.
 func bridgeRequest(r *http.Request, from provider.Protocol, name string, body []byte) (req *Request, err error) {
-	// Claude Code's advisor, run by magpie: the run's agent has no server
-	// tools (advisor_serve.go)
-	advised := name == "Claude Code" && advisedInBridge(from, body)
+	mode, runAdv := adviceGone, ""
+	if name == "Claude Code" {
+		if runAdv = runAdvisor(r.Context(), from, body); runAdv != "" {
+			mode = adviceByRun
+		} else if advisedInBridge(from, body) {
+			mode = adviceByMagpie
+		}
+	}
+	defer func() {
+		if req != nil {
+			req.RunAdvisor = runAdv
+		}
+	}()
 	parse := parse
-	if advised {
+	if mode != adviceGone {
 		parse = func(from provider.Protocol, body []byte) (*Request, error) {
-			req, err := readAdvised(body, false, false, true)
+			req, err := readAdvised(body, false, false, mode)
 			if err != nil {
 				return nil, err
 			}
@@ -7602,7 +7725,7 @@ func bridgeRequest(r *http.Request, from provider.Protocol, name string, body []
 		}
 	}
 	parseAnthropicRequest := func(body []byte, clientMarks bool) (*Request, error) {
-		return readAdvised(body, clientMarks, false, advised)
+		return readAdvised(body, clientMarks, false, mode)
 	}
 	if name == "Claude Code" && wantsClientCache(r, from) {
 		req, err = parseAnthropicRequest(body, true)

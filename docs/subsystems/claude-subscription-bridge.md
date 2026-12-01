@@ -159,6 +159,34 @@ from the client, which is told `KAdvice`'s `server_tool_use` and
 advisor model magpie doesn't serve, go as before.
 `TestBridgeRequestKeepsTheAdvisor`, `TestClaudeTUIAdvisorAnsweredHere`.
 
+An advisor whose model is a Claude model of the subscription the run is on
+(`runAdvisor`: `advisorModel` takes it for the provider the request is
+served on, which `serveClaudeSubscription` puts in the request's context
+with `withRunAdvisor`) is Anthropic's to run, as it is for a Claude Code
+signed in to that account itself. The run is started with `advisorModel`
+in its `--settings` (`claudeRunSettingsFor`, `Request.RunAdvisor`, part of
+`turnKey`), so its Claude Code declares the server tool and Anthropic's
+server answers the call inside the reply, the advice sealed
+(`advisor_redacted_result`). magpie offers no `advisorToolDef` and asks no
+model then. The run's `server_tool_use` and `advisor_tool_result` go to the
+client whole, as the server wrote them (`KServed`, streamed or in a whole
+message), and the reply's `usage.iterations` count the advisor's calls as
+rows of their own (`cliUsage.Iterations`, `advisorRows`). The client echoes
+them in the reply's message: `readAdvised` in `adviceByRun` keeps them
+there as `ServerBlock` parts, which `messageParts` skips, so the
+conversation a run is matched by is the one without them. Read as
+`adviceApart` reads magpie's advisor, the result became a user message in
+the middle of the reply, and a side request after it never found the run
+its words came from. A run told the conversation anew hears only that the
+advisor was consulted (`renderCachedParts`). Under a Fable limit spent on
+ordinary requests, Fable 5.2 still answered as the advisor this way
+(2026-12-01), where magpie's own ask of it was refused 429. A model that
+calls the advisor by the run's MCP name (`mcp__magpie__advisor`, a tool
+the run isn't offered) is answered "No such tool available" by its Claude
+Code: the advisor is never a tool of the client's (`toolStart`).
+`TestBridgeRequestAsksTheRunsOwnAdvisor`, `TestClaudeRunTellsAnthropicsAdvisorWhole`,
+`TestClaudeRunGuessedAdvisorToolIsNotTheClients`, `TestClaudeRunUsageCountsTheAdvisor`.
+
 A turn with `tool_choice` none is offered every tool the client sent, as
 any other turn is (bbfatx on X). Anthropic caches a prompt as tools, then
 system, then messages, so a turn offered fewer tools (a title or summary
@@ -1089,7 +1117,16 @@ Code's AgentSummary (#6128). The last reply then has no call to find a line
 by, so the run is the one with a call line whose conversation is the one
 before that reply, and the session is cut before its first call line
 (`cutBefore`). Before, such a request was told the whole transcript by a new
-Claude Code (90K to 160K cache tokens written for a label). When no branch is
+Claude Code (90K to 160K cache tokens written for a label). A reply that asks
+Anthropic's advisor goes on while the advisor thinks, so the summary comes
+before the reply has made a call: no call line answers it. The run still
+writing that reply (`unended`), its conversation the one before the reply
+and the summary's words the start of what the reply has told the client
+(`replySaid`), is branched where its session stands (`whole`,
+`cutSessionWhole`): the reply's words so far are its lines. A turn past a
+reply the client had from elsewhere has other words and is told whole, as
+before (#5405).
+`TestClaudeBranchForSummaryBeforeTheReplyCalls`. When no branch is
 found the log says why, by structure only: `no branch of a run's session for
 this request: <reason>`.
 

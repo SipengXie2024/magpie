@@ -656,6 +656,26 @@ func withAnthropicModels(settings string) string {
 // no quota.
 var claudeRunSettings = withAnthropicModels(`{"disableDeepLinkRegistration":"disable","showThinkingSummaries":true}`)
 
+// claudeRunSettingsFor is a run's settings with advisorModel set to
+// advisor, Anthropic's id of the model the run's Claude Code asks
+// Anthropic's own advisor on (runAdvisor), when it is one: Claude Code then
+// declares the advisor as it does signed in to the account itself.
+func claudeRunSettingsFor(advisor string) string {
+	if advisor == "" {
+		return claudeRunSettings
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(claudeRunSettings), &m); err != nil {
+		panic(err)
+	}
+	m["advisorModel"] = advisor
+	b, err := json.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
 func claudeUsageArgs() []string {
 	return []string{"-p", "/usage", "--output-format", "json",
 		// verbose: the array of every message, whose usage_report holds

@@ -99,6 +99,41 @@ func advisedInBridge(from provider.Protocol, body []byte) bool {
 	return ok
 }
 
+// runAdvisorKey holds, in a request's context, the Claude subscription
+// whose Claude Code run answers it (withRunAdvisor).
+type runAdvisorKey struct{}
+
+// withRunAdvisor is ctx of a request a run of p, a Claude subscription,
+// answers, for runAdvisor.
+func withRunAdvisor(ctx context.Context, p provider.Provider) context.Context {
+	return context.WithValue(ctx, runAdvisorKey{}, p)
+}
+
+// runAdvisor is the model, by Anthropic's name, that a Claude
+// subscription's run asks Anthropic's server to run the advisor of a
+// Messages request on, or "" when it asks none. The run is the real Claude
+// Code on the subscription's account: given advisorModel in its settings
+// (claudeRunSettingsFor) it declares Anthropic's advisor itself, as a
+// Claude Code signed in to that account does, and the server answers the
+// call in the same request, billed as Anthropic bills it there. That is
+// so when the advisor's model is a Claude model of the same subscription
+// (advisorModel); any other is magpie's to run (advisedInBridge).
+func runAdvisor(ctx context.Context, from provider.Protocol, body []byte) string {
+	p, ok := ctx.Value(runAdvisorKey{}).(provider.Provider)
+	if !ok {
+		return ""
+	}
+	adv := advisorAsked(from, body)
+	if adv == "" {
+		return ""
+	}
+	name, ok := advisorModel(p, adv, wiresOf(ctx))
+	if !ok {
+		return ""
+	}
+	return name
+}
+
 // advisorToolDef is the tool the model is offered for the advisor. It
 // names no vendor and no gateway: it goes upstream as the client's tools
 // do.
@@ -371,4 +406,9 @@ func (s *Server) adviceRound(ctx context.Context, q *Request, said []Part, c Par
 	}
 	ev.Text, res.Text = advice, advice
 	return res, ev
+}
+
+// blockType is the type of a content block Anthropic wrote, whole.
+func blockType(raw json.RawMessage) string {
+	return gjson.GetBytes(raw, "type").String()
 }

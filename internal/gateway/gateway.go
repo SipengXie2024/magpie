@@ -10004,13 +10004,17 @@ var cacheControlField = []byte("cache_control")
 // other request is one bytes.Contains away from this, a scan next to the
 // parse of the same body.
 func parseTranslated(from, to provider.Protocol, body []byte, advised bool) (*Request, error) {
+	mode := adviceGone
+	if advised {
+		mode = adviceByMagpie
+	}
 	if from == provider.Anthropic && to == provider.Anthropic && bodyHasBytes(body, cacheControlField) {
-		if req, err := readAdvised(body, true, false, advised); err == nil {
+		if req, err := readAdvised(body, true, false, mode); err == nil {
 			return afterParse(from, body, req)
 		}
 	}
 	if advised && from == provider.Anthropic {
-		req, err := readAdvised(body, false, false, true)
+		req, err := readAdvised(body, false, false, adviceByMagpie)
 		if err != nil {
 			return nil, err
 		}
@@ -10376,7 +10380,7 @@ func saysSomething(ev Event) bool {
 	switch ev.Kind {
 	case KText:
 		return ev.Text != ""
-	case KToolStart, KSearch, KImage, KAdvice:
+	case KToolStart, KSearch, KImage, KAdvice, KServed:
 		return true
 	}
 	return false

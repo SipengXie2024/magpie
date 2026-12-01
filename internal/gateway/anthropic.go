@@ -148,14 +148,30 @@ func parseAnthropicRequest(body []byte, clientMarks bool) (*Request, error) {
 // out what they never read, as readChat does: the assistant's blocks, the
 // tools' outputs, and the copies of raw values a parse kept would need.
 func readAnthropic(body []byte, clientMarks, facts bool) (*Request, error) {
-	return readAdvised(body, clientMarks, facts, false)
+	return readAdvised(body, clientMarks, facts, adviceGone)
 }
 
-// readAdvised is readAnthropic; advised, Claude Code's advisor is one
-// magpie runs (advisor_serve.go): its calls and results in the
-// conversation are read as the model's tool calls and their results, and
-// its instructions stay as Claude Code wrote them.
-func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error) {
+// advice is who answers the advisor a request's Claude Code declares,
+// which says how readAdvised reads it.
+type advice int
+
+const (
+	// adviceGone: nobody; its calls and results in the conversation go,
+	// and its instructions say it is gone (advisorGoneIn)
+	adviceGone advice = iota
+	// adviceByMagpie: magpie (advisor_serve.go); its calls and results are
+	// read as the model's tool calls and their results
+	adviceByMagpie
+	// adviceByRun: Anthropic's server, asked by a Claude subscription's
+	// run (runAdvisor); its calls and results stay in the assistant's
+	// message, whole, as ServerBlock parts
+	adviceByRun
+)
+
+// readAdvised is readAnthropic, with Claude Code's advisor read as mode
+// says.
+func readAdvised(body []byte, clientMarks, facts bool, mode advice) (*Request, error) {
+	advised := mode == adviceByMagpie
 	decode := decodeJSON
 	if facts {
 		decode = decodeJSONView
@@ -251,12 +267,29 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 				case "thinking":
 					msg.Parts = append(msg.Parts, Part{Kind: Thinking, Text: b.Thinking, Signature: b.Signature, block: true})
 				case "server_tool_use":
-					// the advisor's call, as magpie gave it (advisor_serve.go)
-					if advised && b.Name == advisorTool {
+					switch {
+					case mode == adviceByRun && b.Name == advisorTool:
+						// the advisor's call, as Anthropic's server wrote it
+						if raws == nil {
+							_ = decodeJSON(m.Content, &raws)
+						}
+						if i < len(raws) {
+							msg.Parts = append(msg.Parts, Part{Kind: ServerBlock, Sealed: raws[i], SealedBy: sealAnthropic, block: true})
+						}
+					case advised && b.Name == advisorTool:
+						// the advisor's call, as magpie gave it (advisor_serve.go)
 						msg.Parts = append(msg.Parts, Part{Kind: ToolCall, ID: adviceInID(b.ID), Name: advisorTool, Args: json.RawMessage(`{}`), block: true})
 					}
 				case "advisor_tool_result", "advisor_tool_result_error":
-					if advised {
+					switch {
+					case mode == adviceByRun:
+						if raws == nil {
+							_ = decodeJSON(m.Content, &raws)
+						}
+						if i < len(raws) {
+							msg.Parts = append(msg.Parts, Part{Kind: ServerBlock, Sealed: raws[i], SealedBy: sealAnthropic, block: true})
+						}
+					case advised:
 						text, failed := adviceOf(b.Content)
 						msg.Parts = append(msg.Parts, Part{Kind: ToolResult, CallID: adviceInID(b.ToolUseID), Text: text, IsError: failed, block: true})
 					}
@@ -300,6 +333,11 @@ func readAdvised(body []byte, clientMarks, facts, advised bool) (*Request, error
 					// run by magpie: offered as a tool of the model's
 					// own when the reply is asked (advisor_serve.go)
 					r.Advisor = cmp.Or(r.Advisor, advisorID(t.Model))
+					continue
+				}
+				if mode == adviceByRun {
+					// asked of Anthropic's server by the run, whose model
+					// bridgeRequest names (runAdvisor)
 					continue
 				}
 				// Claude Code's advisor: its instructions, which would
@@ -1936,6 +1974,13 @@ func (e *anthropicEncoder) event(ev Event) {
 		e.cite.hits = append(e.cite.hits, ev.Hits...)
 		e.w.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.index})
 		e.index++
+	case KServed:
+		// a block Anthropic's server wrote, whole as it wrote it
+		e.close()
+		e.fresh = false
+		e.w.event("content_block_start", map[string]any{"type": "content_block_start", "index": e.index, "content_block": json.RawMessage(ev.Text)})
+		e.w.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.index})
+		e.index++
 	case KAdvice:
 		// as Anthropic's own advisor tells it: its call, then its result
 		e.close()
@@ -2040,6 +2085,8 @@ func renderAnthropic(res Result, model string) []byte {
 			content = append(content,
 				map[string]any{"type": "server_tool_use", "id": p.ID, "name": advisorTool, "input": map[string]any{}},
 				adviceBlock(p.ID, p.Text, p.Name))
+		case ServerBlock:
+			content = append(content, p.Sealed)
 		}
 	}
 	id := anthropicID(res.ID)
