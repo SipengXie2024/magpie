@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,6 +94,29 @@ func TestClaudeLaunchFileIsWiredAndTheUsersIsNot(t *testing.T) {
 	}
 	if got := claudeLaunch(home).Field("model").Get(); got != "relay/glm-4.6" {
 		t.Fatalf("a second start set the model to %q, want the one picked", got)
+	}
+	if replace, _ := edit.GetJSON(launch, "modelPicker.replaceBuiltInOptions"); replace != "true" {
+		t.Fatal("the launch picker still includes the built-in tier rows")
+	}
+	var rows []struct{ Model, Label string }
+	raw, _ := edit.GetJSON(launch, "modelPicker.options")
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, row := range rows {
+		if !strings.Contains(row.Model, "/") {
+			t.Errorf("launch picker row %q has no provider", row.Model)
+		}
+		if strings.HasSuffix(row.Model, "[1m]") != strings.Contains(row.Label, "[1m]") {
+			t.Errorf("model %q has window label %q", row.Model, row.Label)
+		}
+		if row.Model == "relay/glm-4.6" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the launch picker omitted the selected provider model")
 	}
 	if got := readFile(userPath); got != user {
 		t.Fatalf("the user's settings.json was written on a second start:\n%s", got)

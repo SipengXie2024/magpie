@@ -18,8 +18,7 @@ import (
 // Code runs to 1M: by its own it held the model to 200K and turned a
 // longer conversation away before Anthropic was asked, so Codex, told the
 // model's 1M window and compacting at 272K, never compacted (magicalaciw18
-// on X). One it knows, and every 4 generation one, whose 1M a subscription
-// without usage credits is refused a short turn on, keep their names.
+// on X). Known models use their own names by default.
 func TestClaudeRunName(t *testing.T) {
 	for model, want := range map[string]string{
 		"claude-fable-5-2":     "claude-fable-5-2[1m]",
@@ -33,14 +32,29 @@ func TestClaudeRunName(t *testing.T) {
 		"claude-haiku-5-5":     "claude-haiku-5-5",
 		"claude-mythos-5-1":    "claude-mythos-5-1",
 		"claude-sonnet-4-6":    "claude-sonnet-4-6",
+		"claude-opus-4-6":      "claude-opus-4-6",
 		"claude-opus-4-8":      "claude-opus-4-8",
 		"claude-haiku-4-5":     "claude-haiku-4-5",
 		"claude-3-7-sonnet":    "claude-3-7-sonnet",
 		"haiku":                "haiku",
 		"m":                    "m",
 	} {
-		if got := claudeRunName(model); got != want {
-			t.Errorf("claudeRunName(%q) = %q, want %q", model, got, want)
+		if got := claudeRunName(model, 0); got != want {
+			t.Errorf("claudeRunName(%q, 0) = %q, want %q", model, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		model  string
+		window int
+		want   string
+	}{
+		{"claude-opus-4-6", 1_000_000, "claude-opus-4-6[1m]"},
+		{"claude-sonnet-4-6", 1_000_000, "claude-sonnet-4-6[1m]"},
+		{"claude-sonnet-4-6", 200_000, "claude-sonnet-4-6"},
+		{"claude-haiku-4-5", 1_000_000, "claude-haiku-4-5"},
+	} {
+		if got := claudeRunName(tc.model, tc.window); got != tc.want {
+			t.Errorf("claudeRunName(%q, %d) = %q, want %q", tc.model, tc.window, got, tc.want)
 		}
 	}
 }

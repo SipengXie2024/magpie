@@ -1164,7 +1164,8 @@ func claudeIn(at place) *Agent {
 		var onTier, tierWords []string
 		for _, t := range claudeTiers {
 			v := env(tierEnv(t))
-			if v == "" {
+			// The launcher lists each provider model by its full ID, including models assigned to tiers.
+			if at.id == ClaudeLaunchID || v == "" {
 				continue
 			}
 			if replace {
@@ -1216,7 +1217,11 @@ func claudeIn(at place) *Agent {
 				continue
 			}
 			label, note := named(o)
-			rows = append(rows, map[string]any{"model": spell(mark1M(o.Value)), "label": label, "description": note})
+			model := spell(mark1M(o.Value))
+			if at.id == ClaudeLaunchID && strings.HasSuffix(model, "[1m]") && !strings.Contains(strings.ToLower(label), "[1m]") {
+				label += " [1m]"
+			}
+			rows = append(rows, map[string]any{"model": model, "label": label, "description": note})
 		}
 		if len(rows) == 0 {
 			return dropPicker()
@@ -1228,7 +1233,7 @@ func claudeIn(at place) *Agent {
 		// row stays, Claude Code keeping it as its own fallback. The flag
 		// goes again with the switch on, the whole picker written either way.
 		picker := map[string]any{"options": rows}
-		if replace {
+		if at.id == ClaudeLaunchID || replace {
 			picker["replaceBuiltInOptions"] = true
 		}
 		stash(map[string]string{pickerKey: "1"})
@@ -1384,7 +1389,7 @@ func claudeIn(at place) *Agent {
 	// on, and while Claude Code itself is on magpie (main set) its main
 	// model's, tiers' and those /model offers (pickerRefs), each with its
 	// own window under the largest. A model Claude Code knows as Claude's has its own window.
-	desktopPlan := func(main string, tiers map[string]string) (top, def int, entries map[string]int) {
+	desktopPlan := func(main string, tiers map[string]string, pickerWindows bool) (top, def int, entries map[string]int) {
 		s := settings.Load().ForAgent("claude")
 		// the user's own top-level autoCompactWindow
 		cur, userTop := edit.GetJSON(path, "autoCompactWindow")
@@ -1450,7 +1455,7 @@ func claudeIn(at place) *Agent {
 			for _, v := range refs {
 				m, _ := tierAt(v)
 				bare := strings.TrimSuffix(m, "[1m]")
-				if v == "" || claudeModel(bare) || provider.ClaudeGroup(bare) {
+				if v == "" || !pickerWindows && (claudeModel(bare) || provider.ClaudeGroup(bare)) {
 					continue
 				}
 				models = append(models, claudeBudget{id: spell(v), window: window[bare], long: strings.HasSuffix(v, "[1m]"), compact: work(bare, false)})
@@ -1511,6 +1516,19 @@ func claudeIn(at place) *Agent {
 		}
 		return false
 	}
+	// A single window also serves a picker whose models all have the same capacity.
+	mixedWindows := func() bool {
+		var first int
+		for _, m := range sharedModels("claude") {
+			if m.Context > 0 {
+				if first != 0 && m.Context != first {
+					return true
+				}
+				first = m.Context
+			}
+		}
+		return false
+	}
 	// writeWindow tells Claude Code the window of the models it runs on
 	// (claudeWindow). While Claude Desktop runs on magpie too, it is the
 	// largest of theirs and each model below it gets its own
@@ -1529,8 +1547,11 @@ func claudeIn(at place) *Agent {
 			forget(windowKey)
 			return dropBudgets()
 		}
-		if (desktopOn() || claudeLongMain(main) && claudeWindow(main, tiers) > 0 || pickerApart(main, tiers)) && (env(claudeCompactEnv) == "" || compactOurs()) {
-			top, def, entries := desktopPlan(main, tiers)
+		// A session can switch providers in /model. Give each pick its own window
+		// in the launcher and in a routed client's managed picker under Full window.
+		pickerWindows := main != "" && (at.id == ClaudeLaunchID || routed() && pickerOurs() && settings.Shared().ForAgent("claude").FullContext && mixedWindows())
+		if (pickerWindows || desktopOn() || claudeLongMain(main) && claudeWindow(main, tiers) > 0 || pickerApart(main, tiers)) && (env(claudeCompactEnv) == "" || compactOurs()) {
+			top, def, entries := desktopPlan(main, tiers, pickerWindows)
 			if top <= 0 {
 				return dropWindow()
 			}

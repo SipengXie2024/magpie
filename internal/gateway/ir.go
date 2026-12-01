@@ -202,6 +202,9 @@ type Request struct {
 	// request's Claude Code runs on picked, "default" for none, "" when
 	// unknown (claudeTTLOf)
 	pickedTTL string
+	// claudeWindow is the explicit window for this subscription route's model.
+	// Claude Code selects an opt-in 4.6 window through its --model argument.
+	claudeWindow int
 	// leanPrompt has the Claude bridge give the caller's instructions as
 	// the run's system prompt, in place of Claude Code's (ClaudeLeanPrompt).
 	leanPrompt bool

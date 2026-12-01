@@ -1086,7 +1086,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	mcpConfig, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
 		"magpie": map[string]any{"command": exe, "args": []string{claudetui.MCPCommand, callbackPath, toolsPath, filepath.Join(tmp, "listed")}},
 	}})
-	args := claudeCLIArgs(claudeRunName(model), string(mcpConfig), req.Effort, req.WebSearch)
+	args := claudeCLIArgs(claudeRunName(model, req.claudeWindow), string(mcpConfig), req.Effort, req.WebSearch)
 	if req.ThinkOff {
 		// the client turned thinking off, as Claude Code's auto mode
 		// classifier and its small asks do: a run at Claude Code's own
@@ -4115,12 +4115,13 @@ var claudeGenRe = lazyre.New(`^claude-(?:opus|sonnet|haiku|fable|mythos)-([0-9]+
 // compacted and failed every turn past 200K instead (magicalaciw18 on X).
 // CLAUDE_CODE_MAX_CONTEXT_TOKENS isn't read for a Claude name; "[1m]" is,
 // and Anthropic serves these models to 1M on a subscription as they are.
-// One Claude Code knows keeps its id, as does every 4 generation one, whose
-// 1M a subscription without usage credits is refused even a short turn
-// on (claude-sonnet-4-6[1m]: "Usage credits required for 1M context"),
-// and one whose window magpie knows to be less.
-func claudeRunName(model string) string {
+// Opus and Sonnet 4.6 require the [1m] variant and an eligible account.
+// An explicit window for that model on the subscription selects the variant.
+func claudeRunName(model string, window int) string {
 	id := strings.ToLower(model)
+	if window >= 1_000_000 && (id == "claude-opus-4-6" || id == "claude-sonnet-4-6") {
+		return model + "[1m]"
+	}
 	m := claudeGenRe.Regexp().FindStringSubmatch(id)
 	if m == nil || slices.Contains(claudeKnownLong, id) {
 		return model
@@ -7530,6 +7531,8 @@ func (s *Server) serveClaudeSubscription(w http.ResponseWriter, r *http.Request,
 			}
 			return nil, nil, err
 		}
+		// Only a window chosen for this model opts in to a subscription's 1M variant.
+		req.claudeWindow = settings.Shared().CappedOwn(p.Contexts[model])
 		// Claude Code is asked for the model by Anthropic's id, not one
 		// the user lists it by (SetModelID): no wire name reaches its run
 		return s.subscription.start(ctx, req, p.OwnModelID(model), dir, owner, from)

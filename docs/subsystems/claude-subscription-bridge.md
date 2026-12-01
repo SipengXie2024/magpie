@@ -70,11 +70,11 @@ tells agents the model's 1M window: Codex, compacting at 272K, never
 compacted and failed every turn past 200K (magicalaciw18 on X).
 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is not read for a Claude name. The models
 Claude Code knows at 1M (`claudeKnownLong`) keep their names, since a new
-name misses the prompt cache once. Every 4 generation model keeps its name
-too: `claude-sonnet-4-6[1m]` is refused even a short turn on an account
-without usage credits ("Usage credits required for 1M context"). The
-reply, the saved session and the logs keep the model as asked; only
-Claude Code's `--model` has the mark.
+name misses the prompt cache once. Opus 4.6 and Sonnet 4.6 use the `[1m]`
+variant when that subscription model has an explicitly configured window of
+at least 1,000,000 tokens after the context cap. Opus 4.6 requires an eligible
+plan, and Sonnet 4.6 requires usage credits. The reply, the saved session and
+the logs use the requested model ID. Claude Code's `--model` selects the variant.
 
 Every Claude Code magpie starts for the subscription (a turn's run, the
 warm-up and model test `askClaude`, `/usage`, and the sign-in's
