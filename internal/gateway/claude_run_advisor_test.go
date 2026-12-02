@@ -60,8 +60,9 @@ func advisedHistory(t *testing.T, model, advisor string, served bool) string {
 
 // Claude Code's advisor through a Claude subscription, its model a Claude
 // model of the same subscription: the run's own Claude Code declares
-// Anthropic's advisor (RunAdvisor), so magpie offers no advisor tool of
-// its own and asks no model. The advisor's call and result the client
+// Anthropic's advisor (RunAdvisor) by the model's tier alias, the newest
+// of that family it knows, so magpie offers no advisor tool of its own and
+// asks no model. The advisor's call and result the client
 // echoes stay in the reply's message, whole, and the conversation a run is
 // matched by is the one without them: a side request after an advisor
 // call (Claude Code's agent summary) goes on in a branch of the run, where
@@ -75,7 +76,7 @@ func TestBridgeRequestAsksTheRunsOwnAdvisor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.RunAdvisor != "claude-fable-5-2" || req.Advisor != "" {
+	if req.RunAdvisor != "fable" || req.Advisor != "" {
 		t.Fatalf("run advisor %q, magpie's %q", req.RunAdvisor, req.Advisor)
 	}
 	if words := allText(req); !strings.Contains(words, advisorNote) || strings.Contains(words, advisorGone) {
@@ -262,5 +263,34 @@ func TestClaudeRunGuessedAdvisorToolIsNotTheClients(t *testing.T) {
 	}
 	if !strings.Contains(raw, `"advisor_tool_result"`) {
 		t.Fatalf("Anthropic's advisor was not told:\n%s", raw)
+	}
+}
+
+// The run's advisor is the tier of the model the client named, by Claude
+// Code's alias: an older version (the fable tier's Fable 5.1, whose limit
+// was spent) is asked as fable, the newest Fable the run's Claude Code
+// knows, and a release keeps it up to date with no setting changed. A
+// Claude model of no tier goes by its id.
+func TestBridgeRequestRunAdvisorByItsTier(t *testing.T) {
+	fresh(t)
+	p := provider.Provider{ID: "sub", Name: "Sub", Key: "k", Anthropic: "http://127.0.0.1:9", Models: []string{"claude-opus-5-5", "claude-fable-5-1", "claude-mythos-5-1"}}
+	if err := provider.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/v1/messages", nil)
+	r = r.WithContext(withRunAdvisor(r.Context(), p))
+	for _, c := range []struct{ advisor, want string }{
+		{"sub/claude-fable-5-1[1m]", "fable"},
+		{"sub/claude-opus-5-5", "opus"},
+		{"claude-fable-5-1", "fable"},
+		{"sub/claude-mythos-5-1", "claude-mythos-5-1"},
+	} {
+		req, err := bridgeRequest(r, provider.Anthropic, "Claude Code", []byte(advisedHistory(t, "sub/claude-opus-5-5", c.advisor, false)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.RunAdvisor != c.want {
+			t.Errorf("advisor %s: the run asks %q, want %q", c.advisor, req.RunAdvisor, c.want)
+		}
 	}
 }

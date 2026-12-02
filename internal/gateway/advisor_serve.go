@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,6 +119,15 @@ func withRunAdvisor(ctx context.Context, p provider.Provider) context.Context {
 // call in the same request, billed as Anthropic bills it there. That is
 // so when the advisor's model is a Claude model of the same subscription
 // (advisorModel); any other is magpie's to run (advisedInBridge).
+//
+// The run is given the model's tier by Claude Code's alias (fable, opus),
+// which its Claude Code takes for the newest model of that family it knows,
+// as it does for a Claude Code signed in to the account: the advisor keeps
+// up with Anthropic's releases as Claude Code updates. The client names a
+// version, as Claude Code offers the advisor only on a model it knows by
+// name ("claude/fable" and a release it doesn't know yet get none): through
+// magpie, its advisorModel alias came as the fable tier's model, Fable 5.1,
+// whose limit was spent, while Fable 5.2 still answered as the advisor.
 func runAdvisor(ctx context.Context, from provider.Protocol, body []byte) string {
 	p, ok := ctx.Value(runAdvisorKey{}).(provider.Provider)
 	if !ok {
@@ -131,7 +141,7 @@ func runAdvisor(ctx context.Context, from provider.Protocol, body []byte) string
 	if !ok {
 		return ""
 	}
-	return name
+	return cmp.Or(claudeTier(name), name)
 }
 
 // advisorToolDef is the tool the model is offered for the advisor. It

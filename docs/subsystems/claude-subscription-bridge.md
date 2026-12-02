@@ -184,6 +184,17 @@ ordinary requests, Fable 5.2 still answered as the advisor this way
 calls the advisor by the run's MCP name (`mcp__magpie__advisor`, a tool
 the run isn't offered) is answered "No such tool available" by its Claude
 Code: the advisor is never a tool of the client's (`toolStart`).
+The run is given the advisor model's tier by Claude Code's alias (`fable`,
+`opus`; `claudeTier`), which its Claude Code takes for the newest model of
+that family it knows, as a Claude Code signed in to the account takes the
+alias: the advisor keeps up with Anthropic's releases as Claude Code
+updates, with no setting changed. The client still names a version: Claude
+Code offers the advisor only on a model it knows by name (2.1.333 offered
+none for `claude/fable`, `claude/claude-fable-latest` or an unreleased
+`claude-fable-6-0`). Through magpie the alias `fable` in its advisorModel
+came as the fable tier's model, Fable 5.1, whose limit was spent, while
+Fable 5.2 still answered as the advisor. A Claude model of no tier (Mythos)
+goes to the run by its id. `TestBridgeRequestRunAdvisorByItsTier`,
 `TestBridgeRequestAsksTheRunsOwnAdvisor`, `TestClaudeRunTellsAnthropicsAdvisorWhole`,
 `TestClaudeRunGuessedAdvisorToolIsNotTheClients`, `TestClaudeRunUsageCountsTheAdvisor`.
 
