@@ -5562,21 +5562,9 @@ func renderClaudePromptAt(req *Request, split int) ([]map[string]any, error) {
 		text.WriteString(envNote(req))
 		text.WriteString(toolChoiceAsk(req))
 		text.WriteString("\n</external_system_instructions>\n\n")
-		// The caller's instructions are a block of their own, marked for the
-		// cache: Claude Code marks only the end of the message, so with them
-		// in one block with the conversation a request whose messages differ
-		// (the next item of a batch, a new conversation under the same
-		// instructions) found nothing cached past Claude Code's own prompt.
-		// The mark's TTL is the one Claude Code uses (runMark): Anthropic
-		// refuses a 1h mark after a 5m one.
-		block := map[string]any{"type": "text", "text": text.String()}
-		if req.clientCache == nil {
-			block["cache_control"] = req.runMark()
-		}
-		blocks = append(blocks, block)
+		blocks = append(blocks, map[string]any{"type": "text", "text": text.String()})
 		text.Reset()
 	}
-	instructions := len(blocks) - 1
 	chunk := -1
 	offered := offeredTools(req.Tools)
 	// A conversation with replies in it is told in two parts: the turns
@@ -5628,13 +5616,15 @@ func renderClaudePromptAt(req *Request, split int) ([]map[string]any, error) {
 	case split > 0:
 		text.WriteString("</current_turn>")
 	}
-	// The one mark a run's first message may have (Claude Code keeps three
-	// of Anthropic's four) moves from the instructions to the history's
-	// last whole chunk, which holds them too: a later run started anew for
-	// the same conversation, as after a change of tools or a turn that
-	// missed its run, reads the history this one wrote, found within
-	// Anthropic's 20-block lookback, instead of writing all of it again.
-	// The turn to answer is never chunked when there is a history: a later
+	// A run's first message carries no mark of magpie's own: Claude Code
+	// spends all four of Anthropic's marks itself (two on its system
+	// prompt, the end of the previous turn and the newest message) on any
+	// request not on a server-kept message thread, as after a reply that
+	// consulted the advisor, and a fifth is refused with a 400 that every
+	// later turn of the session repeats (gd-bench, 2026-12-02). Only a
+	// client that sends marks of its own (clientCache) has the history's
+	// last whole chunk marked, within the count it asked for. The turn to
+	// answer is never chunked when there is a history: a later
 	// run whose history ends further on tells those messages in it.
 	if c := req.clientCache; c != nil {
 		c.fresh = true
@@ -5647,11 +5637,6 @@ func renderClaudePromptAt(req *Request, split int) ([]map[string]any, error) {
 			}
 			blocks[chunk]["cache_control"] = cacheMark(ttl)
 		}
-	} else if chunk >= 0 {
-		if instructions >= 0 {
-			delete(blocks[instructions], "cache_control")
-		}
-		blocks[chunk]["cache_control"] = req.runMark()
 	}
 	return closeBlocks(blocks, &text), nil
 }
@@ -5788,16 +5773,6 @@ const historyChunk = 16
 // cacheMark1h is an hour's prompt-cache mark.
 func cacheMark1h() map[string]string {
 	return map[string]string{"type": "ephemeral", "ttl": "1h"}
-}
-
-// runMark is the prompt-cache mark on what magpie gives a run: kept as
-// long as Claude Code's own (Request.cacheTTL, given to the run by
-// cleanClaudeEnvTTL), since Anthropic refuses a 1h mark after a 5m one.
-func (r *Request) runMark() map[string]string {
-	if r.cacheTTL == "5m" {
-		return cacheMark("5m")
-	}
-	return cacheMark1h()
 }
 
 // historyOpen and historyClose wrap the turns a run started anew is told

@@ -1088,15 +1088,21 @@ own network waits (about 30s) before it draws.
 A run started anew is told the whole conversation in one user message
 (`renderClaudePrompt`), a prefix the prompt cache has never seen, so the
 conversation is written to the cache again and its images are sent again.
-By default, that message holds the history in blocks of `historyChunk`
-messages, and magpie's one mark (Claude Code keeps three of Anthropic's four) is on the
-last whole block, else on the caller's instructions: a later run started
-anew for the same conversation while it is cached reads the history up to an
-earlier run's mark, found within Anthropic's 20-block lookback. A
+That message holds the history in blocks of `historyChunk` messages. By
+default none of its blocks carries a mark of magpie's: Claude Code spends
+all four of Anthropic's marks itself (two on its system prompt, the end of
+the previous turn and the newest message) on any request that is not on a
+server-kept message thread, and a fifth is refused with a 400 that every
+later turn of the run repeats (#7420; Claude Code 2.1.334 marks the
+previous turn only when unthreaded). With client marks (`clientCache`) the
+last whole block is marked when the client's count leaves room: a later run
+started anew for the same conversation while it is cached reads the history
+up to an earlier run's mark, found within Anthropic's 20-block lookback. A
 conversation with no history (no reply that calls no tool, as a sub-agent's
 loop of tool calls that Claude Code's AgentSummary asks a summary of) has
 its every message but the last chunked instead. The turn to answer after a
 history is not chunked, and image blocks count toward the lookback.
+`TestClaudeFirstMessageCarriesNoMark`.
 A turn that goes on in the run that had the last one is told only the
 messages since (`renderClaudeTurn`), and Anthropic reads the rest from the
 cache.
@@ -1108,9 +1114,7 @@ main conversation (`claudeRunTTL`): `FORCE_PROMPT_CACHING_5M`, then
 cache · main conversation"), and an hour with none of them, as Claude Code
 writes it on a subscription within its limits. The run is given it as
 `CLAUDE_CODE_PROMPT_CACHE_TTL` (`cleanClaudeEnvTTL`; a saved account's
-Claude Code reads its own folder's settings, not the user's), and magpie's
-mark in the first message is as long (`Request.runMark`), since Anthropic
-refuses a 1h mark after a 5m one. A session a run goes on from keeps the
+Claude Code reads its own folder's settings, not the user's). A session a run goes on from keeps the
 lifetime it started with (`cachePrefix.ttl`; one saved before it was kept
 is an hour's). Until 11-07 every run was given 1h whatever the pick
 (linkaww). `TestClaudeRunKeepsTheUsersCacheTTL`. Every `savedSession`
@@ -1292,7 +1296,7 @@ replayed transcript, `replaySession`, which then leaves them out of its
 user line) is given the file again when the session's run had it
 (`savedSession.appended`). The system prompt is part of every run key, so
 the file is the one the session's run had. `-p` keeps the instructions in
-the first message, where its mark holds. Tested by
+the first message. Tested by
 `TestClaudeTUIOneOffAskAppendsInstructions`,
 `TestClaudeAppendInTheInteractiveMode`,
 `TestClaudeTUIConversationKeepsItsInstructionsWhereTheFirstAskHadThem` and
