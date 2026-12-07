@@ -273,3 +273,76 @@ var thinkingTyped = lazyre.New(`"type"\s*:\s*"thinking"`)
 // deepseekSignature is the signature DeepSeek's Anthropic endpoint gives
 // its thinking: the reply's id, a UUID.
 var deepseekSignature = lazyre.New(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// Some Anthropic-compatible relays serving Gemini (e.g. Antigravity
+// translators) attach Gemini's thoughtSignature directly onto emitted
+// tool_use blocks as a top-level "signature" field. Anthropic's Messages API
+// rejects that field on tool_use with 400
+// "messages.N.content.M.tool_use.signature: Extra inputs are not permitted"
+// when the same conversation switches to Claude.
+//
+// withoutForeignToolUseSignature strips top-level "signature" from tool_use
+// blocks on requests bound for Claude (api.anthropic.com or a claude- model
+// on any route), leaving tool_use.input and non-Claude upstreams byte for
+// byte.
+func withoutForeignToolUseSignature(p provider.Provider, body []byte) []byte {
+	if !bodyHas(body, `"signature"`) || !bodyHas(body, `"tool_use"`) {
+		return body
+	}
+	if p.VendorHost() != "api.anthropic.com" && !anthropicModel.MatchString(modelOf(body)) {
+		return body
+	}
+	var q map[string]json.RawMessage
+	var msgs []json.RawMessage
+	if decodeJSON(body, &q) != nil || decodeJSON(q["messages"], &msgs) != nil {
+		return body
+	}
+	changed := false
+	for mi, raw := range msgs {
+		content := gjson.GetBytes(raw, "content")
+		if !content.IsArray() {
+			continue
+		}
+		var blocks []json.RawMessage
+		msgChanged := false
+		for _, b := range content.Array() {
+			if b.Get("type").String() == "tool_use" && b.Get("signature").Exists() {
+				var obj map[string]json.RawMessage
+				if decodeJSON([]byte(b.Raw), &obj) == nil {
+					if _, has := obj["signature"]; has {
+						delete(obj, "signature")
+						if nb, err := json.Marshal(obj); err == nil {
+							blocks = append(blocks, nb)
+							msgChanged = true
+							continue
+						}
+					}
+				}
+			}
+			blocks = append(blocks, json.RawMessage(b.Raw))
+		}
+		if !msgChanged {
+			continue
+		}
+		var m map[string]json.RawMessage
+		if decodeJSON(raw, &m) != nil {
+			continue
+		}
+		m["content"], _ = json.Marshal(blocks)
+		nb, err := json.Marshal(m)
+		if err != nil {
+			return body
+		}
+		msgs[mi] = nb
+		changed = true
+	}
+	if !changed {
+		return body
+	}
+	q["messages"], _ = json.Marshal(msgs)
+	out, err := json.Marshal(q)
+	if err != nil {
+		return body
+	}
+	return out
+}

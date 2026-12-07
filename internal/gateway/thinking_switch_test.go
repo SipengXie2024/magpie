@@ -425,3 +425,109 @@ func TestDeepSeekThinkingThenClaudeResponses(t *testing.T) {
 		t.Errorf("Claude's own thinking didn't go back to it: %s", last)
 	}
 }
+
+// A conversation that ran through an Anthropic-compatible Gemini relay (e.g.
+// Antigravity) can carry Gemini's thoughtSignature as a non-standard top-level
+// "signature" field on tool_use blocks. Claude turns those away with 400
+// "messages.N.content.M.tool_use.signature: Extra inputs are not permitted".
+func TestForeignToolUseSignatureLeftOutForClaude(t *testing.T) {
+	fresh(t)
+	for _, p := range []provider.Provider{
+		{ID: "claude-api", Name: "Claude API", Key: "k", Anthropic: "https://relay.example/anthropic", Models: []string{"claude-opus-5-5"}},
+		{ID: "anthropic-direct", Name: "Anthropic Direct", Key: "k", Anthropic: "https://api.anthropic.com", Models: []string{"custom-alias"}},
+		{ID: "deepseek", Name: "DeepSeek", Key: "k", Anthropic: "https://api.deepseek.com/anthropic", Models: []string{"deepseek-v4-pro"}},
+		{ID: "kimi", Name: "Kimi", Key: "k", Anthropic: "https://api.moonshot.ai/anthropic", Models: []string{"kimi-k2.6"}},
+	} {
+		if err := provider.Save(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	find := func(id string) provider.Provider {
+		t.Helper()
+		p, err := provider.Find(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *p
+	}
+	conv := func(model string) []byte {
+		return []byte(`{"model":"` + model + `","messages":[` +
+			`{"role":"user","content":"check"},` +
+			`{"role":"assistant","content":[` +
+			`{"type":"tool_use","id":"call_1","name":"Verify","input":{"signature":"user_arg_kept"},"signature":"EsQlCsElAWkUfRNU"},` +
+			`{"type":"tool_use","id":"call_2","name":"Read","input":{"file_path":"a.go"}}` +
+			`]},` +
+			`{"role":"user","content":[` +
+			`{"type":"tool_result","tool_use_id":"call_1","content":"ok"},` +
+			`{"type":"tool_result","tool_use_id":"call_2","content":"ok"}` +
+			`]}]}`)
+	}
+
+	// Stripped for Claude API and Bedrock/Vertex Claude model IDs, while
+	// keeping any "signature" inside tool_use.input untouched.
+	for _, model := range []string{"claude-opus-5-5", "claude-fable-5-2", "us.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5@20261001"} {
+		got := withoutForeignToolUseSignature(find("claude-api"), conv(model))
+		b0 := gjson.GetBytes(got, "messages.1.content.0")
+		if b0.Get("signature").Exists() {
+			t.Errorf("%s: tool_use.signature stayed: %s", model, b0.Raw)
+		}
+		if b0.Get("input.signature").String() != "user_arg_kept" {
+			t.Errorf("%s: tool_use.input.signature was altered: %s", model, b0.Raw)
+		}
+		if gjson.GetBytes(got, "messages.1.content.1.id").String() != "call_2" {
+			t.Errorf("%s: sibling tool_use changed: %s", model, got)
+		}
+	}
+
+	// Non-Claude providers keep the request byte for byte.
+	for _, c := range []struct{ id, model string }{{"deepseek", "deepseek-v4-pro"}, {"kimi", "kimi-k2.6"}} {
+		orig := conv(c.model)
+		if got := withoutForeignToolUseSignature(find(c.id), orig); string(got) != string(orig) {
+			t.Errorf("%s's body changed: %s", c.id, got)
+		}
+	}
+
+	// A clean Claude request with no tool_use.signature stays byte for byte
+	// (even when tool_use.input has a "signature" key).
+	clean := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Sign","input":{"signature":"keep"}}]}]}`)
+	if got := withoutForeignToolUseSignature(find("claude-api"), clean); string(got) != string(clean) {
+		t.Errorf("clean request changed: %s", got)
+	}
+
+	// End-to-end through the gateway to a strict Anthropic upstream that
+	// rejects tool_use.signature with 400.
+	var seen []byte
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen, _ = io.ReadAll(r.Body)
+		for _, m := range gjson.GetBytes(seen, "messages").Array() {
+			for _, b := range m.Get("content").Array() {
+				if b.Get("type").String() == "tool_use" && b.Get("signature").Exists() {
+					w.WriteHeader(http.StatusBadRequest)
+					io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0.tool_use.signature: Extra inputs are not permitted"}}`)
+					return
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`)
+	}))
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{
+		ID: "claude-strict", Name: "Claude Strict", Key: "sk-ant", Anthropic: up.URL, Models: []string{"claude-opus-5-5"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(string(conv("claude-strict/claude-opus-5-5"))))
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("gateway status = %d %s", rec.Code, rec.Body.String())
+	}
+	if gjson.GetBytes(seen, "messages.1.content.0.signature").Exists() {
+		t.Fatalf("upstream saw tool_use.signature: %s", seen)
+	}
+	if gjson.GetBytes(seen, "messages.1.content.0.input.signature").String() != "user_arg_kept" {
+		t.Fatalf("upstream lost tool_use.input.signature: %s", seen)
+	}
+}
